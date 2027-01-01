@@ -14,4 +14,3 @@ explosions:
 environment:
   protect-player-blocks-from-fire: true
   prevent-lava-casts: true
-  prevent-liquid-flow-through-player-blocks: true
