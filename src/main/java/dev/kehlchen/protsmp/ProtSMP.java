@@ -292,6 +292,23 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         }
     }
 
+    private String serializeInventory(Inventory inventory) {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.set("contents", Arrays.asList(inventory.getContents()));
+        return yaml.saveToString();
+    }
+
+    private ItemStack[] deserializeInventory(String serialized, int size) {
+        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(new StringReader(serialized));
+        List<?> contents = yaml.getList("contents");
+        ItemStack[] result = new ItemStack[size];
+        if (contents != null) for (int i = 0; i < Math.min(size, contents.size()); i++) {
+            Object value = contents.get(i);
+            if (value instanceof ItemStack item) result[i] = item.clone();
+        }
+        return result;
+    }
+
     private String serializeTile(BlockState state) {
         YamlConfiguration yaml = new YamlConfiguration();
         if (state instanceof Container container) {
@@ -407,9 +424,13 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         Location location = event.getView().getTopInventory().getLocation();
         if (location == null || location.getBlock() == null) return;
         ItemStack item = event.getCurrentItem();
-        if (item == null || item.getType().isAir()) return;
-        recordInventory(location.getBlock(), "CLICK:" + event.getAction().name(),
-                item.getType().name(), Math.max(1, item.getAmount()), player.getName());
+        String itemType = item == null || item.getType().isAir() ? "UNKNOWN" : item.getType().name();
+        int amount = item == null ? 0 : item.getAmount();
+        Inventory inventory = event.getView().getTopInventory();
+        String before = serializeInventory(inventory);
+        getServer().getScheduler().runTask(this, () -> recordInventory(location.getBlock(),
+                "CLICK:" + event.getAction().name(), itemType, amount, player.getName(),
+                before, serializeInventory(inventory)));
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -417,12 +438,13 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         if (!getConfig().getBoolean("history.inventory-events", true)) return;
         if (!(event.getWhoClicked() instanceof Player player)) return;
         Location location = event.getView().getTopInventory().getLocation();
-        if (location == null) return;
+        if (location == null || location.getBlock() == null) return;
         ItemStack item = event.getOldCursor();
-        if (item != null && !item.getType().isAir()) {
-            recordInventory(location.getBlock(), "DRAG", item.getType().name(),
-                    Math.max(1, item.getAmount()), player.getName());
-        }
+        Inventory inventory = event.getView().getTopInventory();
+        String before = serializeInventory(inventory);
+        getServer().getScheduler().runTask(this, () -> recordInventory(location.getBlock(), "DRAG",
+                item == null ? "UNKNOWN" : item.getType().name(), item == null ? 0 : item.getAmount(),
+                player.getName(), before, serializeInventory(inventory)));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -453,17 +475,20 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         });
     }
 
-    private void recordInventory(Block block, String action, String item, int amount, String actor) {
+    private void recordInventory(Block block, String action, String item, int amount, String actor,
+                                  String beforeContents, String afterContents) {
         if (databaseWriter == null) return;
         String world = block.getWorld().getName();
         int x = block.getX(), y = block.getY(), z = block.getZ();
         long time = Instant.now().getEpochSecond();
         databaseWriter.execute(() -> {
             try (PreparedStatement statement = writerDatabase.prepareStatement(
-                    "INSERT INTO inventory_history(world,x,y,z,action,item,amount,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?)")) {
+                    "INSERT INTO inventory_history(world,x,y,z,action,item,amount,actor,created_at,before_contents,after_contents) VALUES(?,?,?,?,?,?,?,?,?,?,?)")) {
                 statement.setString(1, world); statement.setInt(2, x); statement.setInt(3, y); statement.setInt(4, z);
                 statement.setString(5, action); statement.setString(6, item); statement.setInt(7, amount);
-                statement.setString(8, actor); statement.setLong(9, time); statement.executeUpdate();
+                statement.setString(8, actor); statement.setLong(9, time);
+                statement.setString(10, beforeContents); statement.setString(11, afterContents);
+                statement.executeUpdate();
             } catch (SQLException exception) { getLogger().warning("Inventory history write failed: " + exception.getMessage()); }
         });
     }
