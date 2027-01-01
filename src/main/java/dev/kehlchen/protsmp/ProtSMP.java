@@ -253,6 +253,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onSignChange(SignChangeEvent event) {
+        if (!getConfig().getBoolean("history.sign-edits", true)) return;
         Block block = event.getBlock();
         recordBlock(block, "SIGN_EDIT", block.getType(), block.getType(),
                 block.getBlockData().getAsString(), block.getBlockData().getAsString(), event.getPlayer().getName());
@@ -260,6 +261,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryClick(InventoryClickEvent event) {
+        if (!getConfig().getBoolean("history.inventory-events", true)) return;
         if (!(event.getWhoClicked() instanceof Player player) || event.getClickedInventory() == null
                 || event.getClickedInventory() != event.getView().getTopInventory()) return;
         Location location = event.getView().getTopInventory().getLocation();
@@ -272,6 +274,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryDrag(InventoryDragEvent event) {
+        if (!getConfig().getBoolean("history.inventory-events", true)) return;
         if (!(event.getWhoClicked() instanceof Player player)) return;
         Location location = event.getView().getTopInventory().getLocation();
         if (location == null) return;
