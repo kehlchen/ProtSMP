@@ -34,6 +34,10 @@ import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntitySpawnEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.hanging.HangingPlaceEvent;
 import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.Hanging;
@@ -136,6 +140,15 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                       created_at INTEGER NOT NULL, before_material TEXT, after_material TEXT,
                       before_data TEXT, after_data TEXT, before_tile TEXT, after_tile TEXT
                     )""");
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS entity_history (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT, world TEXT NOT NULL,
+                      x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
+                      entity_uuid TEXT NOT NULL, entity_type TEXT NOT NULL,
+                      action TEXT NOT NULL, actor TEXT, details TEXT,
+                      created_at INTEGER NOT NULL
+                    )""");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_entity_location ON entity_history(world,x,y,z,created_at)");
                 statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS inventory_history (
                       id INTEGER PRIMARY KEY AUTOINCREMENT, world TEXT NOT NULL,
@@ -378,6 +391,52 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             spawner.setMaxNearbyEntities(yaml.getInt("nearby"));
         } else return;
         state.update(true, false);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntitySpawn(EntitySpawnEvent event) {
+        if (getConfig().getBoolean("history.entity-events", true))
+            recordEntity(event.getEntity(), "SPAWN", null, event.getEntity().getType().name());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityDeath(EntityDeathEvent event) {
+        if (getConfig().getBoolean("history.entity-events", true)) {
+            Player killer = event.getEntity().getKiller();
+            recordEntity(event.getEntity(), "DEATH", killer == null ? null : killer.getName(),
+                    "drops=" + event.getDrops().size() + ",xp=" + event.getDroppedExp());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityInteract(PlayerInteractEntityEvent event) {
+        if (getConfig().getBoolean("history.entity-events", true))
+            recordEntity(event.getRightClicked(), "INTERACT", event.getPlayer().getName(), "right-click");
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onHangingPlace(HangingPlaceEvent event) {
+        if (getConfig().getBoolean("history.entity-events", true))
+            recordEntity(event.getEntity(), "PLACE", event.getPlayer().getName(), "hanging-entity");
+    }
+
+    private void recordEntity(Entity entity, String action, String actor, String details) {
+        if (databaseWriter == null) return;
+        Location location = entity.getLocation();
+        String world = location.getWorld().getName();
+        int x = location.getBlockX(), y = location.getBlockY(), z = location.getBlockZ();
+        String uuid = entity.getUniqueId().toString();
+        String type = entity.getType().name();
+        long time = Instant.now().getEpochSecond();
+        databaseWriter.execute(() -> {
+            try (PreparedStatement statement = writerDatabase.prepareStatement(
+                    "INSERT INTO entity_history(world,x,y,z,entity_uuid,entity_type,action,actor,details,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")) {
+                statement.setString(1, world); statement.setInt(2, x); statement.setInt(3, y); statement.setInt(4, z);
+                statement.setString(5, uuid); statement.setString(6, type); statement.setString(7, action);
+                statement.setString(8, actor); statement.setString(9, details); statement.setLong(10, time);
+                statement.executeUpdate();
+            } catch (SQLException exception) { getLogger().warning("Entity history write failed: " + exception.getMessage()); }
+        });
     }
 
     private void recordEnvironmentalChange(Block block, String action, Material after, String afterData) {
