@@ -172,14 +172,15 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                     event.getBlock());
             return;
         }
-        for (Block block : event.blockList()) {
+        event.blockList().removeIf(block -> {
             if (isPlayerPlaced(block)) {
-                event.blockList().remove(block);
-            } else {
-                record(block, "EXPLOSION:" + event.getBlock().getType(),
-                        block.getType(), null);
+                logPrevented("Explosion blocked from destroying a player-placed block", block);
+                return true;
             }
-        }
+            record(block, "EXPLOSION:" + event.getBlock().getType(),
+                    block.getType(), null);
+            return false;
+        });
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
