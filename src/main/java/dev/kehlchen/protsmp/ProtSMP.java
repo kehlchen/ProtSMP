@@ -573,9 +573,11 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             return true;
         }
         if (args[0].equalsIgnoreCase("cancel")) {
-            if (sender instanceof Player player && pendingOperations.remove(player.getUniqueId()) != null)
-                sender.sendMessage("§ePending operation cancelled.");
-            else sender.sendMessage("§7No pending operation.");
+            if (sender instanceof Player player) {
+                boolean hadPending = pendingOperations.remove(player.getUniqueId()) != null;
+                hadPending |= pendingInventories.remove(player.getUniqueId()) != null;
+                sender.sendMessage(hadPending ? "§ePending operation cancelled." : "§7No pending operation.");
+            } else sender.sendMessage("§cPlayers only.");
             return true;
         }
         if (args[0].equalsIgnoreCase("rollback") || args[0].equalsIgnoreCase("restore")) {
