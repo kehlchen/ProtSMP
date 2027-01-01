@@ -1,0 +1,17 @@
+# ProtSMP protection settings
+logging:
+  prevented-actions: true
+
+explosions:
+  # TNT may still damage entities, but only naturally generated blocks are destroyed.
+  tnt-natural-blocks-only: true
+  # End crystals and respawn anchors are fully disabled as explosion sources.
+  disable-end-crystal-explosions: true
+  disable-respawn-anchor-explosions: true
+  # Also disable other non-TNT block/entity explosions (for example beds).
+  disable-other-explosions: true
+
+environment:
+  protect-player-blocks-from-fire: true
+  prevent-lava-casts: true
+  prevent-liquid-flow-through-player-blocks: true
