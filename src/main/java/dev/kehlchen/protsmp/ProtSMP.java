@@ -671,6 +671,14 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             } catch (IllegalArgumentException exception) { sender.sendMessage("§c" + exception.getMessage()); }
             return true;
         }
+        if (args[0].equalsIgnoreCase("entities")) {
+            if (!(sender instanceof Player player) || !sender.hasPermission("protsmp.lookup")) {
+                sender.sendMessage("§cPlayers with lookup permission only."); return true;
+            }
+            int radius = args.length > 1 ? Integer.parseInt(args[1]) : 5;
+            showEntityHistory(sender, player.getLocation(), radius);
+            return true;
+        }
         if (args[0].equalsIgnoreCase("inventoryrollback")) {
             if (!(sender instanceof Player player) || !sender.hasPermission("protsmp.rollback")) {
                 sender.sendMessage("§cPlayers with rollback permission only."); return true;
@@ -698,6 +706,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         sender.sendMessage("§e/protsmp rollback|restore [radius] [player=name] [action=BREAK] [since=2d] [limit=100]");
         sender.sendMessage("§e/protsmp confirm | cancel");
         sender.sendMessage("§e/protsmp inventory [radius]");
+        sender.sendMessage("§e/protsmp entities [radius]");
         sender.sendMessage("§e/protsmp inventoryrollback [radius]");
     }
 
@@ -817,6 +826,27 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         }
         player.sendMessage("§a" + (pending.restore() ? "Restored " : "Rolled back ") + changed
                 + " block(s). §7Skipped " + skipped + " because their state changed.");
+    }
+
+    private void showEntityHistory(CommandSender sender, Location center, int radius) {
+        if (radius < 1 || radius > 32) { sender.sendMessage("§cRadius must be 1-32."); return; }
+        try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT entity_type,action,actor,details,x,y,z,created_at FROM entity_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? ORDER BY created_at DESC,id DESC LIMIT 50")) {
+            bindArea(statement, center, radius);
+            try (ResultSet rows = statement.executeQuery()) {
+                int count = 0;
+                while (rows.next()) {
+                    count++;
+                    String actor = rows.getString("actor");
+                    sender.sendMessage("§7[" + TIME_FORMAT.format(Instant.ofEpochSecond(rows.getLong("created_at")))
+                            + "] §f" + rows.getString("action") + " §e" + rows.getString("entity_type")
+                            + " §7at " + rows.getInt("x") + " " + rows.getInt("y") + " " + rows.getInt("z")
+                            + " by §b" + (actor == null ? "Environment" : actor)
+                            + " §8" + rows.getString("details"));
+                }
+                if (count == 0) sender.sendMessage("§7No entity history found.");
+            }
+        } catch (SQLException exception) { sender.sendMessage("§cEntity history query failed."); }
     }
 
     private void prepareInventoryRollback(Player player, int radius) {
