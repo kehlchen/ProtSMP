@@ -1,17 +1,16 @@
 package dev.kehlchen.protsmp;
 
+import org.bukkit.Chunk;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.block.Block;
-import org.bukkit.block.BlockState;
-import org.bukkit.block.TileState;
-import org.bukkit.Chunk;
 import org.bukkit.entity.EnderCrystal;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockBurnEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockFromToEvent;
@@ -21,7 +20,6 @@ import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
@@ -39,11 +37,16 @@ public final class ProtSMP extends JavaPlugin implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
         Block block = event.getBlockPlaced();
-        Chunk chunk = block.getChunk();
-        Set<String> entries = readPlacedBlocks(chunk);
+        Set<String> entries = readPlacedBlocks(block.getChunk());
         entries.add(localKey(block));
-        chunk.getPersistentDataContainer().set(placedBlocksKey, PersistentDataType.STRING,
-                String.join(";", entries));
+        writePlacedBlocks(block.getChunk(), entries);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent event) {
+        Block block = event.getBlock();
+        Set<String> entries = readPlacedBlocks(block.getChunk());
+        if (entries.remove(localKey(block))) writePlacedBlocks(block.getChunk(), entries);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -67,13 +70,17 @@ public final class ProtSMP extends JavaPlugin implements Listener {
         }
 
         if (getConfig().getBoolean("explosions.tnt-natural-blocks-only", true)) {
-            filterPlayerPlacedBlocks(event.blockList());
+            int before = event.blockList().size();
+            event.blockList().removeIf(this::isPlayerPlaced);
+            int prevented = before - event.blockList().size();
+            if (prevented > 0) logPrevented("TNT destruction of " + prevented
+                    + " player-placed block(s)", source.getLocation().getBlock());
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onBlockExplode(BlockExplodeEvent event) {
-        if (isRespawnAnchor(event.getBlock())
+        if (event.getBlock().getType() == Material.RESPAWN_ANCHOR
                 && getConfig().getBoolean("explosions.disable-respawn-anchor-explosions", true)) {
             event.setCancelled(true);
             logPrevented("Respawn anchor explosion", event.getBlock());
@@ -98,53 +105,26 @@ public final class ProtSMP extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onBlockIgnite(BlockIgniteEvent event) {
-        if (!getConfig().getBoolean("environment.protect-player-blocks-from-fire", true)) return;
-        Block target = event.getBlock();
-        if (isPlayerPlaced(target)) {
+        if (getConfig().getBoolean("environment.protect-player-blocks-from-fire", true)
+                && isPlayerPlaced(event.getBlock())) {
             event.setCancelled(true);
-            logPrevented("Fire ignition on a player-placed block", target);
+            logPrevented("Fire ignition on a player-placed block", event.getBlock());
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onLiquidFlow(BlockFromToEvent event) {
-        if (!getConfig().getBoolean("environment.prevent-lava-casts", true)) return;
+        if (!getConfig().getBoolean("environment.prevent-lava-casts", true)
+                || event.getBlock().getType() != Material.LAVA) return;
+
         Block source = event.getBlock();
         Block target = event.getToBlock();
-        boolean lava = source.getType() == Material.LAVA
-                || source.getType() == Material.LAVA_CAULDRON;
-        if (!lava) return;
-
-        if (isPlayerPlaced(source) || isPlayerPlaced(target)) {
+        boolean touchesBuild = isPlayerPlaced(source) || isPlayerPlaced(target)
+                || isPlayerPlaced(target.getRelative(0, -1, 0));
+        if (touchesBuild) {
             event.setCancelled(true);
-            logPrevented("Lava flow affecting a player-placed block", target);
-            return;
+            logPrevented("Lava flow/cast near a player-placed block", target);
         }
-
-        // Stop lava from spreading across a protected build surface, which also prevents
-        // common cobblestone/stone generator casts against player-built structures.
-        if (getConfig().getBoolean("environment.prevent-liquid-flow-through-player-blocks", true)) {
-            for (Block relative : target.getRelative(0, -1, 0).getRelative(0, 0, 0)
-                    .getChunk().getTileEntities()) {
-                // Chunk tile entities are intentionally not used as a protection boundary.
-                // The actual target/source checks above remain the authoritative rule.
-                break;
-            }
-        }
-    }
-
-    private void filterPlayerPlacedBlocks(java.util.List<Block> blocks) {
-        int before = blocks.size();
-        blocks.removeIf(this::isPlayerPlaced);
-        int prevented = before - blocks.size();
-        if (prevented > 0 && getConfig().getBoolean("logging.prevented-actions", true)) {
-            getLogger().info("Prevented TNT from destroying " + prevented
-                    + " player-placed block(s).");
-        }
-    }
-
-    private boolean isRespawnAnchor(Block block) {
-        return block.getType() == Material.RESPAWN_ANCHOR;
     }
 
     private boolean isPlayerPlaced(Block block) {
@@ -161,6 +141,15 @@ public final class ProtSMP extends JavaPlugin implements Listener {
             }
         }
         return result;
+    }
+
+    private void writePlacedBlocks(Chunk chunk, Set<String> entries) {
+        if (entries.isEmpty()) {
+            chunk.getPersistentDataContainer().remove(placedBlocksKey);
+        } else {
+            chunk.getPersistentDataContainer().set(placedBlocksKey, PersistentDataType.STRING,
+                    String.join(";", entries));
+        }
     }
 
     private String localKey(Block block) {
