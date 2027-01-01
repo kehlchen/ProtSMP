@@ -1,4 +1,4 @@
-# ProtSMP protection settings
+# ProtSMP protection and audit settings
 logging:
   prevented-actions: true
 
@@ -8,9 +8,14 @@ explosions:
   # End crystals and respawn anchors are fully disabled as explosion sources.
   disable-end-crystal-explosions: true
   disable-respawn-anchor-explosions: true
-  # Also disable other non-TNT block/entity explosions (for example beds).
+  # Also disable other non-TNT block/entity explosions (for example beds and creepers).
   disable-other-explosions: true
 
 environment:
   protect-player-blocks-from-fire: true
   prevent-lava-casts: true
+
+history:
+  # Container click/drag and sign edit auditing is enabled by default.
+  inventory-events: true
+  sign-edits: true
