@@ -42,6 +42,7 @@ import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.block.Action;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -554,6 +555,21 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             } catch (IllegalArgumentException exception) { sender.sendMessage("§c" + exception.getMessage()); }
             return true;
         }
+        if (args[0].equalsIgnoreCase("confirm")) {
+            if (!(sender instanceof Player player)) { sender.sendMessage("Players only."); return true; }
+            PendingOperation pending = pendingOperations.remove(player.getUniqueId());
+            if (pending == null || pending.expiresAt() < System.currentTimeMillis()) {
+                sender.sendMessage("§cNo pending operation. Prepare a rollback or restore first."); return true;
+            }
+            executeChanges(player, pending);
+            return true;
+        }
+        if (args[0].equalsIgnoreCase("cancel")) {
+            if (sender instanceof Player player && pendingOperations.remove(player.getUniqueId()) != null)
+                sender.sendMessage("§ePending operation cancelled.");
+            else sender.sendMessage("§7No pending operation.");
+            return true;
+        }
         if (args[0].equalsIgnoreCase("rollback") || args[0].equalsIgnoreCase("restore")) {
             if (!(sender instanceof Player player)) { sender.sendMessage("Players only."); return true; }
             if (!sender.hasPermission("protsmp.rollback")) { sender.sendMessage("§cNo permission."); return true; }
@@ -582,6 +598,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         sender.sendMessage("§e/protsmp inspect");
         sender.sendMessage("§e/protsmp lookup [radius] [player=name] [action=PLACE] [since=2h] [limit=20]");
         sender.sendMessage("§e/protsmp rollback|restore [radius] [player=name] [action=BREAK] [since=2d] [limit=100]");
+        sender.sendMessage("§e/protsmp confirm | cancel");
         sender.sendMessage("§e/protsmp inventory [radius]");
     }
 
@@ -641,11 +658,11 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     }
 
     private void applyHistory(Player player, int radius, Filter filter, boolean restore) {
-        StringBuilder sql = new StringBuilder("SELECT id,x,y,z,action,before_material,after_material,before_data,after_data,before_tile,after_tile FROM block_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND created_at>=? AND before_material IS NOT NULL AND after_material IS NOT NULL");
+        StringBuilder sql = new StringBuilder("SELECT x,y,z,before_material,after_material,before_data,after_data,before_tile,after_tile FROM block_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND created_at>=? AND before_material IS NOT NULL AND after_material IS NOT NULL");
         if (filter.actor != null) sql.append(" AND actor LIKE ?");
         if (filter.action != null) sql.append(" AND action LIKE ?");
         sql.append(restore ? " ORDER BY created_at ASC,id ASC LIMIT ?" : " ORDER BY created_at DESC,id DESC LIMIT ?");
-        List<String[]> changes = new ArrayList<>();
+        List<Change> changes = new ArrayList<>();
         try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(sql.toString())) {
             int i = bindArea(statement, player.getLocation(), radius);
             statement.setLong(i++, filter.since);
@@ -653,43 +670,54 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             if (filter.action != null) statement.setString(i++, "%" + filter.action + "%");
             statement.setInt(i, filter.limit);
             try (ResultSet rows = statement.executeQuery()) {
-                while (rows.next()) changes.add(new String[]{rows.getString("x"), rows.getString("y"), rows.getString("z"),
-                        rows.getString(restore ? "after_material" : "before_material"),
-                        rows.getString(restore ? "after_data" : "before_data"),
+                while (rows.next()) changes.add(new Change(rows.getInt("x"), rows.getInt("y"), rows.getInt("z"),
                         rows.getString(restore ? "before_material" : "after_material"),
-                        rows.getString(restore ? "after_tile" : "before_tile")});
+                        rows.getString(restore ? "after_material" : "before_material"),
+                        rows.getString(restore ? "before_data" : "after_data"),
+                        rows.getString(restore ? "after_data" : "before_data"),
+                        rows.getString(restore ? "after_tile" : "before_tile")));
             }
         } catch (SQLException exception) { player.sendMessage("§cCould not prepare operation."); return; }
+        if (changes.isEmpty()) { player.sendMessage("§7No matching changes found."); return; }
+        pendingOperations.put(player.getUniqueId(), new PendingOperation(changes, restore,
+                System.currentTimeMillis() + 30_000));
+        player.sendMessage("§ePreview: " + changes.size() + " block change(s) will be "
+                + (restore ? "restored" : "rolled back") + ".");
+        player.sendMessage("§cType /protsmp confirm within 30 seconds, or /protsmp cancel.");
+    }
+
+    private void executeChanges(Player player, PendingOperation pending) {
         int changed = 0, skipped = 0;
-        for (String[] row : changes) {
-            int x = Integer.parseInt(row[0]), y = Integer.parseInt(row[1]), z = Integer.parseInt(row[2]);
-            Block block = player.getWorld().getBlockAt(x, y, z);
+        for (Change change : pending.changes()) {
+            Block block = player.getWorld().getBlockAt(change.x(), change.y(), change.z());
             Material expected;
-            try { expected = Material.valueOf(row[5]); } catch (IllegalArgumentException exception) { skipped++; continue; }
-            if (block.getType() != expected) { skipped++; continue; }
             Material target;
-            try { target = Material.valueOf(row[3]); } catch (IllegalArgumentException exception) { skipped++; continue; }
-            Material old = block.getType();
-            String oldData = block.getBlockData().getAsString();
+            try {
+                expected = Material.valueOf(change.expected());
+                target = Material.valueOf(change.target());
+            } catch (IllegalArgumentException exception) { skipped++; continue; }
+            if (block.getType() != expected) { skipped++; continue; }
+            String currentData = block.getBlockData().getAsString();
+            if (change.expectedData() != null && !change.expectedData().isBlank()
+                    && !currentData.equals(change.expectedData())) { skipped++; continue; }
+            String oldTile = serializeTile(block.getState());
             block.setType(target, false);
-            if (row[4] != null && !row[4].isBlank() && target.isBlock()) {
-                try { block.setBlockData(getServer().createBlockData(row[4]), false); }
-                catch (IllegalArgumentException ignored) { /* Material restoration remains valid. */ }
+            if (change.targetData() != null && !change.targetData().isBlank() && target.isBlock()) {
+                try { block.setBlockData(getServer().createBlockData(change.targetData()), false); }
+                catch (IllegalArgumentException ignored) { }
             }
-            restoreTile(block, row[6]);
-            if (target.isAir()) {
-                Set<String> entries = readPlacedBlocks(block.getChunk());
-                if (entries.remove(localKey(block))) writePlacedBlocks(block.getChunk(), entries);
-            } else if (restore) {
-                Set<String> entries = readPlacedBlocks(block.getChunk());
-                entries.add(localKey(block)); writePlacedBlocks(block.getChunk(), entries);
-            }
-            recordBlock(block, restore ? "RESTORE" : "ROLLBACK", old, target, oldData,
-                    block.getBlockData().getAsString(), null, null, serializeTile(block.getState()), player.getName());
+            restoreTile(block, change.targetTile());
+            Set<String> entries = readPlacedBlocks(block.getChunk());
+            if (target.isAir()) entries.remove(localKey(block));
+            else entries.add(localKey(block));
+            writePlacedBlocks(block.getChunk(), entries);
+            recordBlock(block, pending.restore() ? "RESTORE" : "ROLLBACK", expected, target,
+                    currentData, block.getBlockData().getAsString(), oldTile,
+                    serializeTile(block.getState()), player.getName());
             changed++;
         }
-        player.sendMessage("§a" + (restore ? "Restored " : "Rolled back ") + changed
-                + " block(s). §7Skipped " + skipped + " because their current state did not match.");
+        player.sendMessage("§a" + (pending.restore() ? "Restored " : "Rolled back ") + changed
+                + " block(s). §7Skipped " + skipped + " because their state changed.");
     }
 
     private void showInventoryHistory(CommandSender sender, Location center, int radius) {
