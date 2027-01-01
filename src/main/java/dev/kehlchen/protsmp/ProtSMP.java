@@ -314,7 +314,13 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
 
     private String serializeTile(BlockState state) {
         YamlConfiguration yaml = new YamlConfiguration();
-        if (state instanceof Container container) {
+        if (state instanceof Furnace furnace) {
+            yaml.set("kind", "furnace");
+            yaml.set("contents", Arrays.asList(furnace.getInventory().getContents()));
+            yaml.set("burn-time", furnace.getBurnTime());
+            yaml.set("cook-time", furnace.getCookTime());
+            yaml.set("cook-time-total", furnace.getCookTimeTotal());
+        } else if (state instanceof Container container) {
             yaml.set("kind", "container");
             yaml.set("contents", Arrays.asList(container.getInventory().getContents()));
         } else if (state instanceof Sign sign) {
@@ -338,7 +344,18 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         YamlConfiguration yaml = YamlConfiguration.loadConfiguration(new StringReader(serialized));
         BlockState state = block.getState();
         String kind = yaml.getString("kind", "");
-        if (kind.equals("container") && state instanceof Container container) {
+        if (kind.equals("furnace") && state instanceof Furnace furnace) {
+            List<?> contents = yaml.getList("contents");
+            ItemStack[] items = new ItemStack[furnace.getInventory().getSize()];
+            if (contents != null) for (int i = 0; i < Math.min(items.length, contents.size()); i++) {
+                Object value = contents.get(i);
+                if (value instanceof ItemStack item) items[i] = item.clone();
+            }
+            furnace.getInventory().setContents(items);
+            furnace.setBurnTime((short) yaml.getInt("burn-time"));
+            furnace.setCookTime((short) yaml.getInt("cook-time"));
+            furnace.setCookTimeTotal(yaml.getInt("cook-time-total"));
+        } else if (kind.equals("container") && state instanceof Container container) {
             List<?> contents = yaml.getList("contents");
             ItemStack[] items = new ItemStack[container.getInventory().getSize()];
             if (contents != null) for (int i = 0; i < Math.min(items.length, contents.size()); i++) {
@@ -395,7 +412,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityChangeBlock(EntityChangeBlockEvent event) {
         Block block = event.getBlock();
-        recordBlock(block, "ENTITY_CHANGE:" + event.getEntityType(), block.getType(), event.getTo(),
+        recordBlock(block, "ENTITY_CHANGE:" + event.getEntity().getType().name(), block.getType(), event.getTo(),
                 block.getBlockData().getAsString(), event.getTo().createBlockData().getAsString(),
                 serializeTile(block.getState()), null, null);
     }
