@@ -14,7 +14,9 @@ ProtSMP is a Paper protection and audit plugin with CoreProtect-inspired block i
 - Player block placement and break history.
 - TNT and other allowed explosion block changes.
 - Fire destruction, block form/fade/growth/spread and fluid flow.
-- Entity-caused block changes and item-frame break events.
+- Entity-caused block changes.
+- Entity spawn, death, player interaction and hanging-entity placement/break events.
+- Nearby entity audit lookup with `/protsmp entities [radius]`.
 - Sign edits, including sign text snapshots.
 - Container interaction records with before/after inventory snapshots.
 - SQLite writes run on a dedicated worker thread.
@@ -28,6 +30,7 @@ ProtSMP is a Paper protection and audit plugin with CoreProtect-inspired block i
 | `/protsmp rollback [radius] [player=name] [action=BREAK] [since=2d] [limit=100]` | Prepare a block rollback preview. |
 | `/protsmp restore [radius] [player=name] [action=BREAK] [since=2d] [limit=100]` | Prepare a block restore preview. |
 | `/protsmp inventory [radius]` | View nearby container interaction records. |
+| `/protsmp entities [radius]` | View nearby entity history. |
 | `/protsmp inventoryrollback [radius]` | Prepare rollback of the latest recorded container transaction nearby. |
 | `/protsmp confirm` | Confirm a pending block or container rollback/restore within 30 seconds. |
 | `/protsmp cancel` | Cancel a pending operation. |
@@ -47,6 +50,7 @@ Snapshots support container contents, sign text and spawner settings. Other bloc
 - The Bukkit/Paper event API does not expose a universal reversible snapshot for every entity, physics update, plugin-driven mutation or inventory transfer. ProtSMP records the supported event families; it cannot guarantee complete CoreProtect parity.
 - Container rollback currently targets the latest matching recorded transaction, not arbitrary multi-transaction inventory history.
 - Entity and item-frame events are audit entries, not entity restoration/respawn operations.
+- Physics-only recalculations that do not expose an actual state transition are not logged as block changes; supported fluid/form/fade/grow/spread transitions are logged.
 - Sign, container and spawner data are serialized; arbitrary plugin-specific tile data is not.
 
 ## Requirements and build
