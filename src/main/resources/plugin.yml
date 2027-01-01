@@ -1,0 +1,6 @@
+name: ProtSMP
+version: 1.0.0
+main: dev.kehlchen.protsmp.ProtSMP
+api-version: '26.3'
+description: Prevents explosions and environmental damage from griefing player builds.
+author: kehlchen
