@@ -1,15 +1,20 @@
 name: ProtSMP
-version: 1.1.0
+version: 1.2.0
 main: dev.kehlchen.protsmp.ProtSMP
 api-version: '26.3'
-description: Protects builds and records block history for SMP servers.
+description: Build protection, block inspection, rollback and audit history for SMP servers.
 author: kehlchen
 commands:
   protsmp:
-    description: Inspect ProtSMP block history.
-    usage: /protsmp lookup [radius]
-    permission: protsmp.lookup
+    description: Inspect, query and manage ProtSMP history.
+    usage: /protsmp
 permissions:
   protsmp.lookup:
-    description: Allows querying recorded block history.
+    description: Allows querying block and inventory history.
+    default: op
+  protsmp.inspect:
+    description: Allows using interactive block inspection.
+    default: op
+  protsmp.rollback:
+    description: Allows rolling back and restoring recorded block changes.
     default: op
