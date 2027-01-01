@@ -6,6 +6,11 @@ import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.block.Block;
 import org.bukkit.block.Sign;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Container;
+import org.bukkit.block.Furnace;
+import org.bukkit.block.CreatureSpawner;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -22,8 +27,16 @@ import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockFromToEvent;
 import org.bukkit.event.block.BlockIgniteEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.BlockFormEvent;
+import org.bukkit.event.block.BlockFadeEvent;
+import org.bukkit.event.block.BlockGrowEvent;
+import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
+import org.bukkit.entity.ItemFrame;
+import org.bukkit.entity.Hanging;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -33,6 +46,7 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.StringReader;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -43,9 +57,13 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.UUID;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -57,6 +75,10 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     private NamespacedKey placedBlocksKey;
     private Connection writerDatabase;
     private ExecutorService databaseWriter;
+    private final Map<UUID, PendingOperation> pendingOperations = new HashMap<>();
+    private record Change(int x, int y, int z, String expected, String target,
+                          String expectedData, String targetData, String targetTile) {}
+    private record PendingOperation(List<Change> changes, boolean restore, long expiresAt) {}
 
     @Override
     public void onEnable() {
@@ -109,14 +131,15 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                       x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
                       action TEXT NOT NULL, material TEXT NOT NULL, actor TEXT,
                       created_at INTEGER NOT NULL, before_material TEXT, after_material TEXT,
-                      before_data TEXT, after_data TEXT
+                      before_data TEXT, after_data TEXT, before_tile TEXT, after_tile TEXT
                     )""");
                 statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS inventory_history (
                       id INTEGER PRIMARY KEY AUTOINCREMENT, world TEXT NOT NULL,
                       x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
                       action TEXT NOT NULL, item TEXT NOT NULL, amount INTEGER NOT NULL,
-                      actor TEXT NOT NULL, created_at INTEGER NOT NULL
+                      actor TEXT NOT NULL, created_at INTEGER NOT NULL,
+                      before_contents TEXT, after_contents TEXT
                     )""");
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_history_location ON block_history(world,x,y,z,created_at)");
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_history_actor ON block_history(actor,created_at)");
@@ -126,10 +149,25 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             ensureColumn("after_material", "TEXT");
             ensureColumn("before_data", "TEXT");
             ensureColumn("after_data", "TEXT");
+            ensureColumn("before_tile", "TEXT");
+            ensureColumn("after_tile", "TEXT");
+            ensureInventoryColumn("before_contents", "TEXT");
+            ensureInventoryColumn("after_contents", "TEXT");
             return true;
         } catch (SQLException exception) {
             getLogger().severe("Could not initialize SQLite history: " + exception.getMessage());
             return false;
+        }
+    }
+
+    private void ensureInventoryColumn(String name, String type) throws SQLException {
+        boolean exists = false;
+        try (Statement statement = writerDatabase.createStatement();
+             ResultSet columns = statement.executeQuery("PRAGMA table_info(inventory_history)")) {
+            while (columns.next()) if (name.equalsIgnoreCase(columns.getString("name"))) exists = true;
+        }
+        if (!exists) try (Statement statement = writerDatabase.createStatement()) {
+            statement.executeUpdate("ALTER TABLE inventory_history ADD COLUMN " + name + " " + type);
         }
     }
 
@@ -151,7 +189,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         entries.add(localKey(block));
         writePlacedBlocks(block.getChunk(), entries);
         recordBlock(block, "PLACE", Material.AIR, block.getType(), null, block.getBlockData().getAsString(),
-                event.getPlayer().getName());
+                null, serializeTile(block.getState()), event.getPlayer().getName());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -161,7 +199,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         String previousData = block.getBlockData().getAsString();
         Set<String> entries = readPlacedBlocks(block.getChunk());
         if (entries.remove(localKey(block))) writePlacedBlocks(block.getChunk(), entries);
-        recordBlock(block, "BREAK", previous, Material.AIR, previousData, null, event.getPlayer().getName());
+        recordBlock(block, "BREAK", previous, Material.AIR, previousData, null,
+                serializeTile(block.getState()), null, event.getPlayer().getName());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -185,7 +224,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             event.blockList().removeIf(block -> {
                 if (isPlayerPlaced(block)) return true;
                 String data = block.getBlockData().getAsString();
-                recordBlock(block, "EXPLOSION:TNT", block.getType(), Material.AIR, data, null, null);
+                recordBlock(block, "EXPLOSION:TNT", block.getType(), Material.AIR, data, null,
+                        serializeTile(block.getState()), null, null);
                 return false;
             });
             int prevented = before - event.blockList().size();
@@ -227,7 +267,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             return;
         }
         Block block = event.getBlock();
-        recordBlock(block, "BURN", block.getType(), Material.AIR, block.getBlockData().getAsString(), null, null);
+        recordBlock(block, "BURN", block.getType(), Material.AIR, block.getBlockData().getAsString(), null,
+                serializeTile(block.getState()), null, null);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -256,7 +297,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         if (!getConfig().getBoolean("history.sign-edits", true)) return;
         Block block = event.getBlock();
         recordBlock(block, "SIGN_EDIT", block.getType(), block.getType(),
-                block.getBlockData().getAsString(), block.getBlockData().getAsString(), event.getPlayer().getName());
+                block.getBlockData().getAsString(), block.getBlockData().getAsString(),
+                serializeTile(block.getState()), serializeTile(block.getState()), event.getPlayer().getName());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -295,18 +337,19 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     }
 
     private void recordBlock(Block block, String action, Material before, Material after,
-                             String beforeData, String afterData, String actor) {
+                             String beforeData, String afterData, String beforeTile, String afterTile, String actor) {
         if (databaseWriter == null) return;
         String world = block.getWorld().getName();
         int x = block.getX(), y = block.getY(), z = block.getZ();
         long time = Instant.now().getEpochSecond();
         databaseWriter.execute(() -> {
-            String sql = "INSERT INTO block_history(world,x,y,z,action,material,actor,created_at,before_material,after_material,before_data,after_data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
+            String sql = "INSERT INTO block_history(world,x,y,z,action,material,actor,created_at,before_material,after_material,before_data,after_data,before_tile,after_tile) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
             try (PreparedStatement statement = writerDatabase.prepareStatement(sql)) {
                 statement.setString(1, world); statement.setInt(2, x); statement.setInt(3, y); statement.setInt(4, z);
                 statement.setString(5, action); statement.setString(6, before.name()); statement.setString(7, actor);
                 statement.setLong(8, time); statement.setString(9, before.name()); statement.setString(10, after.name());
                 statement.setString(11, beforeData); statement.setString(12, afterData);
+                statement.setString(13, beforeTile); statement.setString(14, afterTile);
                 statement.executeUpdate();
             } catch (SQLException exception) { getLogger().warning("History write failed: " + exception.getMessage()); }
         });
@@ -517,7 +560,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                 entries.add(localKey(block)); writePlacedBlocks(block.getChunk(), entries);
             }
             recordBlock(block, restore ? "RESTORE" : "ROLLBACK", old, target, oldData,
-                    block.getBlockData().getAsString(), player.getName());
+                    block.getBlockData().getAsString(), null, serializeTile(block.getState()), player.getName());
             changed++;
         }
         player.sendMessage("§a" + (restore ? "Restored " : "Rolled back ") + changed
