@@ -19,3 +19,4 @@ history:
   # Container click/drag and sign edit auditing is enabled by default.
   inventory-events: true
   sign-edits: true
+  entity-events: true
