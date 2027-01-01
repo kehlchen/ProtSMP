@@ -1,5 +1,5 @@
 name: ProtSMP
-version: 1.2.0
+version: 1.3.0
 main: dev.kehlchen.protsmp.ProtSMP
 api-version: '26.3'
 description: Build protection, block inspection, rollback and audit history for SMP servers.
