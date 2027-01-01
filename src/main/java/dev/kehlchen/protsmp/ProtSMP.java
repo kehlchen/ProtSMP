@@ -5,11 +5,13 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.block.Block;
+import org.bukkit.block.Sign;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.EnderCrystal;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -20,7 +22,13 @@ import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockFromToEvent;
 import org.bukkit.event.block.BlockIgniteEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.block.Action;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -34,15 +42,21 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public final class ProtSMP extends JavaPlugin implements Listener, CommandExecutor {
     private static final DateTimeFormatter TIME_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
-
     private NamespacedKey placedBlocksKey;
-    private Connection database;
+    private Connection writerDatabase;
+    private ExecutorService databaseWriter;
 
     @Override
     public void onEnable() {
@@ -53,56 +67,80 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
+        databaseWriter = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "ProtSMP-Database-Writer");
+            thread.setDaemon(true);
+            return thread;
+        });
         getServer().getPluginManager().registerEvents(this, this);
-        if (getCommand("protsmp") != null) {
-            getCommand("protsmp").setExecutor(this);
-        }
-        getLogger().info("ProtSMP enabled. Build protection and block audit history are active.");
+        if (getCommand("protsmp") != null) getCommand("protsmp").setExecutor(this);
+        getLogger().info("ProtSMP enabled. Protection, inspection and history logging are active.");
     }
 
     @Override
     public void onDisable() {
-        if (database != null) {
+        if (databaseWriter != null) {
+            databaseWriter.shutdown();
             try {
-                database.close();
-            } catch (SQLException exception) {
-                getLogger().severe("Could not close the audit database: " + exception.getMessage());
+                if (!databaseWriter.awaitTermination(10, TimeUnit.SECONDS)) {
+                    databaseWriter.shutdownNow();
+                    getLogger().warning("Database writer did not finish within 10 seconds.");
+                }
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                databaseWriter.shutdownNow();
             }
+        }
+        if (writerDatabase != null) {
+            try { writerDatabase.close(); }
+            catch (SQLException exception) { getLogger().severe("Could not close SQLite: " + exception.getMessage()); }
         }
     }
 
     private boolean openDatabase() {
         try {
             File folder = getDataFolder();
-            if (!folder.exists() && !folder.mkdirs()) {
-                getLogger().severe("Could not create plugin data directory.");
-                return false;
-            }
-            database = DriverManager.getConnection("jdbc:sqlite:" +
-                    new File(folder, "history.db").getAbsolutePath());
-            try (Statement statement = database.createStatement()) {
+            if (!folder.exists() && !folder.mkdirs()) return false;
+            writerDatabase = DriverManager.getConnection("jdbc:sqlite:" + new File(folder, "history.db").getAbsolutePath());
+            try (Statement statement = writerDatabase.createStatement()) {
                 statement.executeUpdate("""
-                        CREATE TABLE IF NOT EXISTS block_history (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            world TEXT NOT NULL,
-                            x INTEGER NOT NULL,
-                            y INTEGER NOT NULL,
-                            z INTEGER NOT NULL,
-                            action TEXT NOT NULL,
-                            material TEXT NOT NULL,
-                            actor TEXT,
-                            created_at INTEGER NOT NULL
-                        )
-                        """);
+                    CREATE TABLE IF NOT EXISTS block_history (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT, world TEXT NOT NULL,
+                      x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
+                      action TEXT NOT NULL, material TEXT NOT NULL, actor TEXT,
+                      created_at INTEGER NOT NULL, before_material TEXT, after_material TEXT,
+                      before_data TEXT, after_data TEXT
+                    )""");
                 statement.executeUpdate("""
-                        CREATE INDEX IF NOT EXISTS idx_history_location
-                        ON block_history(world, x, y, z, created_at)
-                        """);
+                    CREATE TABLE IF NOT EXISTS inventory_history (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT, world TEXT NOT NULL,
+                      x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
+                      action TEXT NOT NULL, item TEXT NOT NULL, amount INTEGER NOT NULL,
+                      actor TEXT NOT NULL, created_at INTEGER NOT NULL
+                    )""");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_history_location ON block_history(world,x,y,z,created_at)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_history_actor ON block_history(actor,created_at)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_inventory_location ON inventory_history(world,x,y,z,created_at)");
             }
+            ensureColumn("before_material", "TEXT");
+            ensureColumn("after_material", "TEXT");
+            ensureColumn("before_data", "TEXT");
+            ensureColumn("after_data", "TEXT");
             return true;
         } catch (SQLException exception) {
             getLogger().severe("Could not initialize SQLite history: " + exception.getMessage());
             return false;
+        }
+    }
+
+    private void ensureColumn(String name, String type) throws SQLException {
+        boolean exists = false;
+        try (Statement statement = writerDatabase.createStatement();
+             ResultSet columns = statement.executeQuery("PRAGMA table_info(block_history)")) {
+            while (columns.next()) if (name.equalsIgnoreCase(columns.getString("name"))) exists = true;
+        }
+        if (!exists) try (Statement statement = writerDatabase.createStatement()) {
+            statement.executeUpdate("ALTER TABLE block_history ADD COLUMN " + name + " " + type);
         }
     }
 
@@ -112,48 +150,47 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         Set<String> entries = readPlacedBlocks(block.getChunk());
         entries.add(localKey(block));
         writePlacedBlocks(block.getChunk(), entries);
-        record(block, "PLACE", block.getType(), event.getPlayer().getName());
+        recordBlock(block, "PLACE", Material.AIR, block.getType(), null, block.getBlockData().getAsString(),
+                event.getPlayer().getName());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
         Block block = event.getBlock();
-        Material previousType = block.getType();
+        Material previous = block.getType();
+        String previousData = block.getBlockData().getAsString();
         Set<String> entries = readPlacedBlocks(block.getChunk());
         if (entries.remove(localKey(block))) writePlacedBlocks(block.getChunk(), entries);
-        record(block, "BREAK", previousType, event.getPlayer().getName());
+        recordBlock(block, "BREAK", previous, Material.AIR, previousData, null, event.getPlayer().getName());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onEntityExplode(EntityExplodeEvent event) {
         Entity source = event.getEntity();
-
         if (source instanceof EnderCrystal
                 && getConfig().getBoolean("explosions.disable-end-crystal-explosions", true)) {
             event.setCancelled(true);
             logPrevented("End crystal explosion", source.getLocation().getBlock());
             return;
         }
-
         if (!(source instanceof TNTPrimed)) {
             if (getConfig().getBoolean("explosions.disable-other-explosions", true)) {
                 event.setCancelled(true);
-                logPrevented("Non-TNT entity explosion (" + source.getType() + ")",
-                        source.getLocation().getBlock());
+                logPrevented("Non-TNT entity explosion (" + source.getType() + ")", source.getLocation().getBlock());
             }
             return;
         }
-
         if (getConfig().getBoolean("explosions.tnt-natural-blocks-only", true)) {
             int before = event.blockList().size();
             event.blockList().removeIf(block -> {
                 if (isPlayerPlaced(block)) return true;
-                record(block, "EXPLOSION:TNT", block.getType(), null);
+                String data = block.getBlockData().getAsString();
+                recordBlock(block, "EXPLOSION:TNT", block.getType(), Material.AIR, data, null, null);
                 return false;
             });
             int prevented = before - event.blockList().size();
-            if (prevented > 0) logPrevented("TNT destruction of " + prevented
-                    + " player-placed block(s)", source.getLocation().getBlock());
+            if (prevented > 0) logPrevented("TNT destruction of " + prevented + " player-placed block(s)",
+                    source.getLocation().getBlock());
         }
     }
 
@@ -165,11 +202,9 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             logPrevented("Respawn anchor explosion", event.getBlock());
             return;
         }
-
         if (getConfig().getBoolean("explosions.disable-other-explosions", true)) {
             event.setCancelled(true);
-            logPrevented("Non-TNT block explosion (" + event.getBlock().getType() + ")",
-                    event.getBlock());
+            logPrevented("Non-TNT block explosion (" + event.getBlock().getType() + ")", event.getBlock());
             return;
         }
         event.blockList().removeIf(block -> {
@@ -177,8 +212,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                 logPrevented("Explosion blocked from destroying a player-placed block", block);
                 return true;
             }
-            record(block, "EXPLOSION:" + event.getBlock().getType(),
-                    block.getType(), null);
+            recordBlock(block, "EXPLOSION:" + event.getBlock().getType(), block.getType(), Material.AIR,
+                    block.getBlockData().getAsString(), null, null);
             return false;
         });
     }
@@ -191,7 +226,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             logPrevented("Fire burning a player-placed block", event.getBlock());
             return;
         }
-        record(event.getBlock(), "BURN", event.getBlock().getType(), null);
+        Block block = event.getBlock();
+        recordBlock(block, "BURN", block.getType(), Material.AIR, block.getBlockData().getAsString(), null, null);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -207,164 +243,318 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     public void onLiquidFlow(BlockFromToEvent event) {
         if (!getConfig().getBoolean("environment.prevent-lava-casts", true)
                 || event.getBlock().getType() != Material.LAVA) return;
-
         Block source = event.getBlock();
         Block target = event.getToBlock();
-        boolean touchesBuild = isPlayerPlaced(source) || isPlayerPlaced(target)
-                || isPlayerPlaced(target.getRelative(0, -1, 0));
-        if (touchesBuild) {
+        if (isPlayerPlaced(source) || isPlayerPlaced(target) || isPlayerPlaced(target.getRelative(0, -1, 0))) {
             event.setCancelled(true);
             logPrevented("Lava flow/cast near a player-placed block", target);
         }
     }
 
-    private boolean openDatabaseForQuery() {
-        return database != null;
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSignChange(SignChangeEvent event) {
+        Block block = event.getBlock();
+        recordBlock(block, "SIGN_EDIT", block.getType(), block.getType(),
+                block.getBlockData().getAsString(), block.getBlockData().getAsString(), event.getPlayer().getName());
     }
 
-    private void record(Block block, String action, Material material, String actor) {
-        if (database == null) return;
-        String sql = "INSERT INTO block_history(world,x,y,z,action,material,actor,created_at) " +
-                "VALUES(?,?,?,?,?,?,?,?)";
-        try (PreparedStatement statement = database.prepareStatement(sql)) {
-            statement.setString(1, block.getWorld().getName());
-            statement.setInt(2, block.getX());
-            statement.setInt(3, block.getY());
-            statement.setInt(4, block.getZ());
-            statement.setString(5, action);
-            statement.setString(6, material.name());
-            statement.setString(7, actor);
-            statement.setLong(8, Instant.now().getEpochSecond());
-            statement.executeUpdate();
-        } catch (SQLException exception) {
-            getLogger().warning("Failed to record block history: " + exception.getMessage());
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player) || event.getClickedInventory() == null
+                || event.getClickedInventory() != event.getView().getTopInventory()) return;
+        Location location = event.getView().getTopInventory().getLocation();
+        if (location == null || location.getBlock() == null) return;
+        ItemStack item = event.getCurrentItem();
+        if (item == null || item.getType().isAir()) return;
+        recordInventory(location.getBlock(), "CLICK:" + event.getAction().name(),
+                item.getType().name(), Math.max(1, item.getAmount()), player.getName());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryDrag(InventoryDragEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        Location location = event.getView().getTopInventory().getLocation();
+        if (location == null) return;
+        ItemStack item = event.getOldCursor();
+        if (item != null && !item.getType().isAir()) {
+            recordInventory(location.getBlock(), "DRAG", item.getType().name(),
+                    Math.max(1, item.getAmount()), player.getName());
         }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onInspectInteract(PlayerInteractEvent event) {
+        if (event.getAction() != Action.RIGHT_CLICK_BLOCK || event.getClickedBlock() == null) return;
+        Player player = event.getPlayer();
+        if (!player.hasPermission("protsmp.inspect") || !player.hasMetadata("protsmp.inspect")) return;
+        event.setCancelled(true);
+        showBlockHistory(player, event.getClickedBlock());
+    }
+
+    private void recordBlock(Block block, String action, Material before, Material after,
+                             String beforeData, String afterData, String actor) {
+        if (databaseWriter == null) return;
+        String world = block.getWorld().getName();
+        int x = block.getX(), y = block.getY(), z = block.getZ();
+        long time = Instant.now().getEpochSecond();
+        databaseWriter.execute(() -> {
+            String sql = "INSERT INTO block_history(world,x,y,z,action,material,actor,created_at,before_material,after_material,before_data,after_data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
+            try (PreparedStatement statement = writerDatabase.prepareStatement(sql)) {
+                statement.setString(1, world); statement.setInt(2, x); statement.setInt(3, y); statement.setInt(4, z);
+                statement.setString(5, action); statement.setString(6, before.name()); statement.setString(7, actor);
+                statement.setLong(8, time); statement.setString(9, before.name()); statement.setString(10, after.name());
+                statement.setString(11, beforeData); statement.setString(12, afterData);
+                statement.executeUpdate();
+            } catch (SQLException exception) { getLogger().warning("History write failed: " + exception.getMessage()); }
+        });
+    }
+
+    private void recordInventory(Block block, String action, String item, int amount, String actor) {
+        if (databaseWriter == null) return;
+        String world = block.getWorld().getName();
+        int x = block.getX(), y = block.getY(), z = block.getZ();
+        long time = Instant.now().getEpochSecond();
+        databaseWriter.execute(() -> {
+            try (PreparedStatement statement = writerDatabase.prepareStatement(
+                    "INSERT INTO inventory_history(world,x,y,z,action,item,amount,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?)")) {
+                statement.setString(1, world); statement.setInt(2, x); statement.setInt(3, y); statement.setInt(4, z);
+                statement.setString(5, action); statement.setString(6, item); statement.setInt(7, amount);
+                statement.setString(8, actor); statement.setLong(9, time); statement.executeUpdate();
+            } catch (SQLException exception) { getLogger().warning("Inventory history write failed: " + exception.getMessage()); }
+        });
+    }
+
+    private Connection openReadConnection() throws SQLException {
+        return DriverManager.getConnection("jdbc:sqlite:" + new File(getDataFolder(), "history.db").getAbsolutePath());
+    }
+
+    private record Filter(String actor, String action, long since, int limit) {}
+
+    private Filter parseFilter(String[] args, int start, int defaultLimit) {
+        String actor = null, action = null;
+        long since = 0;
+        int limit = defaultLimit;
+        for (int i = start; i < args.length; i++) {
+            String[] pair = args[i].split("=", 2);
+            if (pair.length != 2) throw new IllegalArgumentException("Expected key=value filters.");
+            switch (pair[0].toLowerCase(Locale.ROOT)) {
+                case "player" -> actor = pair[1];
+                case "action" -> action = pair[1].toUpperCase(Locale.ROOT);
+                case "since" -> since = Instant.now().minusSeconds(parseDuration(pair[1])).getEpochSecond();
+                case "limit" -> limit = Integer.parseInt(pair[1]);
+                default -> throw new IllegalArgumentException("Unknown filter: " + pair[0]);
+            }
+        }
+        if (limit < 1 || limit > 1000) throw new IllegalArgumentException("Limit must be 1-1000.");
+        return new Filter(actor, action, since, limit);
+    }
+
+    private long parseDuration(String input) {
+        String value = input.toLowerCase(Locale.ROOT);
+        long multiplier = 1;
+        if (value.endsWith("m")) multiplier = 60;
+        else if (value.endsWith("h")) multiplier = 3600;
+        else if (value.endsWith("d")) multiplier = 86400;
+        else throw new IllegalArgumentException("Duration must use m, h or d (for example 30m, 2h, 7d).");
+        return Math.multiplyExact(Long.parseLong(value.substring(0, value.length() - 1)), multiplier);
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (args.length == 0 || !args[0].equalsIgnoreCase("lookup")) {
-            sender.sendMessage("§eUsage: /protsmp lookup [radius] or /protsmp lookup <x> <y> <z> [radius]");
-            return true;
-        }
-        if (!sender.hasPermission("protsmp.lookup")) {
-            sender.sendMessage("§cYou do not have permission to inspect block history.");
-            return true;
-        }
-
-        Location center;
-        int radius = 5;
-        try {
-            if (args.length == 1 || args.length == 2) {
-                if (!(sender instanceof org.bukkit.entity.Player player)) {
-                    sender.sendMessage("§cConsole usage: /protsmp lookup <x> <y> <z> [radius]");
-                    return true;
-                }
-                center = player.getLocation();
-                if (args.length == 2) radius = Integer.parseInt(args[1]);
-            } else if (args.length == 4 || args.length == 5) {
-                if (!(sender instanceof org.bukkit.entity.Player player)) {
-                    sender.sendMessage("§cConsole lookup requires a world context; use in-game coordinates.");
-                    return true;
-                }
-                center = player.getLocation().clone();
-                center.setX(Integer.parseInt(args[1]));
-                center.setY(Integer.parseInt(args[2]));
-                center.setZ(Integer.parseInt(args[3]));
-                if (args.length == 5) radius = Integer.parseInt(args[4]);
+        if (args.length == 0) { sendUsage(sender); return true; }
+        if (args[0].equalsIgnoreCase("inspect")) {
+            if (!(sender instanceof Player player)) { sender.sendMessage("Players only."); return true; }
+            if (!player.hasPermission("protsmp.inspect")) { sender.sendMessage("§cNo permission."); return true; }
+            if (player.hasMetadata("protsmp.inspect")) {
+                player.removeMetadata("protsmp.inspect", this);
+                player.sendMessage("§eInspect mode disabled.");
             } else {
-                sender.sendMessage("§cInvalid arguments. See /protsmp lookup.");
-                return true;
+                player.setMetadata("protsmp.inspect", new org.bukkit.metadata.FixedMetadataValue(this, true));
+                player.sendMessage("§aInspect mode enabled. Right-click a block to view its history.");
             }
-        } catch (NumberFormatException exception) {
-            sender.sendMessage("§cCoordinates and radius must be whole numbers.");
             return true;
         }
-
-        if (radius < 1 || radius > 32) {
-            sender.sendMessage("§cRadius must be between 1 and 32 blocks.");
+        if (args[0].equalsIgnoreCase("lookup")) {
+            if (!(sender instanceof Player player)) { sender.sendMessage("Lookup is currently player-only."); return true; }
+            if (!sender.hasPermission("protsmp.lookup")) { sender.sendMessage("§cNo permission."); return true; }
+            int radius = 5, filterStart = 1;
+            try {
+                if (args.length > 1 && !args[1].contains("=")) { radius = Integer.parseInt(args[1]); filterStart = 2; }
+                if (radius < 1 || radius > 32) throw new IllegalArgumentException("Radius must be 1-32.");
+                showHistory(sender, player.getLocation(), radius, parseFilter(args, filterStart, 20));
+            } catch (IllegalArgumentException exception) { sender.sendMessage("§c" + exception.getMessage()); }
             return true;
         }
-        showHistory(sender, center, radius);
+        if (args[0].equalsIgnoreCase("rollback") || args[0].equalsIgnoreCase("restore")) {
+            if (!(sender instanceof Player player)) { sender.sendMessage("Players only."); return true; }
+            if (!sender.hasPermission("protsmp.rollback")) { sender.sendMessage("§cNo permission."); return true; }
+            int radius = 5, filterStart = 1;
+            try {
+                if (args.length > 1 && !args[1].contains("=")) { radius = Integer.parseInt(args[1]); filterStart = 2; }
+                if (radius < 1 || radius > 32) throw new IllegalArgumentException("Radius must be 1-32.");
+                Filter filter = parseFilter(args, filterStart, 100);
+                applyHistory(player, radius, filter, args[0].equalsIgnoreCase("restore"));
+            } catch (IllegalArgumentException exception) { sender.sendMessage("§c" + exception.getMessage()); }
+            return true;
+        }
+        if (args[0].equalsIgnoreCase("inventory")) {
+            if (!(sender instanceof Player player) || !sender.hasPermission("protsmp.lookup")) {
+                sender.sendMessage("§cPlayers with lookup permission only."); return true;
+            }
+            int radius = args.length > 1 ? Integer.parseInt(args[1]) : 5;
+            showInventoryHistory(sender, player.getLocation(), radius);
+            return true;
+        }
+        sendUsage(sender);
         return true;
     }
 
-    private void showHistory(CommandSender sender, Location center, int radius) {
-        if (!openDatabaseForQuery()) {
-            sender.sendMessage("§cHistory database is unavailable.");
-            return;
-        }
-        String sql = """
-                SELECT x,y,z,action,material,actor,created_at
-                FROM block_history
-                WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
-                  AND z BETWEEN ? AND ?
-                ORDER BY created_at DESC, id DESC
-                LIMIT 20
-                """;
-        int found = 0;
-        try (PreparedStatement statement = database.prepareStatement(sql)) {
-            statement.setString(1, center.getWorld().getName());
-            statement.setInt(2, center.getBlockX() - radius);
-            statement.setInt(3, center.getBlockX() + radius);
-            statement.setInt(4, center.getBlockY() - radius);
-            statement.setInt(5, center.getBlockY() + radius);
-            statement.setInt(6, center.getBlockZ() - radius);
-            statement.setInt(7, center.getBlockZ() + radius);
-            try (ResultSet results = statement.executeQuery()) {
-                while (results.next()) {
-                    found++;
-                    String actor = results.getString("actor");
-                    if (actor == null) actor = "Environment";
-                    sender.sendMessage("§7[" + TIME_FORMAT.format(
-                            Instant.ofEpochSecond(results.getLong("created_at"))) + "] §f"
-                            + results.getString("action") + " §e" + results.getString("material")
-                            + " §7at §f" + results.getInt("x") + " "
-                            + results.getInt("y") + " " + results.getInt("z")
-                            + " §7by §b" + actor);
+    private void sendUsage(CommandSender sender) {
+        sender.sendMessage("§e/protsmp inspect");
+        sender.sendMessage("§e/protsmp lookup [radius] [player=name] [action=PLACE] [since=2h] [limit=20]");
+        sender.sendMessage("§e/protsmp rollback|restore [radius] [player=name] [action=BREAK] [since=2d] [limit=100]");
+        sender.sendMessage("§e/protsmp inventory [radius]");
+    }
+
+    private void showHistory(CommandSender sender, Location center, int radius, Filter filter) {
+        StringBuilder sql = new StringBuilder("SELECT x,y,z,action,material,actor,created_at FROM block_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND created_at>=?");
+        if (filter.actor != null) sql.append(" AND actor LIKE ?");
+        if (filter.action != null) sql.append(" AND action LIKE ?");
+        sql.append(" ORDER BY created_at DESC,id DESC LIMIT ?");
+        try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            int i = bindArea(statement, center, radius);
+            statement.setLong(i++, filter.since);
+            if (filter.actor != null) statement.setString(i++, filter.actor);
+            if (filter.action != null) statement.setString(i++, "%" + filter.action + "%");
+            statement.setInt(i, filter.limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                int count = 0;
+                while (rows.next()) {
+                    count++;
+                    String actor = rows.getString("actor");
+                    sender.sendMessage("§7[" + TIME_FORMAT.format(Instant.ofEpochSecond(rows.getLong("created_at"))) + "] §f"
+                            + rows.getString("action") + " §e" + rows.getString("material") + " §7at §f"
+                            + rows.getInt("x") + " " + rows.getInt("y") + " " + rows.getInt("z")
+                            + " §7by §b" + (actor == null ? "Environment" : actor));
                 }
+                sender.sendMessage("§a" + count + " history entr(y/ies).");
             }
-        } catch (SQLException exception) {
-            sender.sendMessage("§cCould not query block history.");
-            getLogger().warning("History lookup failed: " + exception.getMessage());
-            return;
+        } catch (SQLException exception) { sender.sendMessage("§cHistory query failed."); getLogger().warning(exception.getMessage()); }
+    }
+
+    private int bindArea(PreparedStatement statement, Location center, int radius) throws SQLException {
+        statement.setString(1, center.getWorld().getName());
+        statement.setInt(2, center.getBlockX() - radius); statement.setInt(3, center.getBlockX() + radius);
+        statement.setInt(4, center.getBlockY() - radius); statement.setInt(5, center.getBlockY() + radius);
+        statement.setInt(6, center.getBlockZ() - radius); statement.setInt(7, center.getBlockZ() + radius);
+        return 8;
+    }
+
+    private void showBlockHistory(Player player, Block block) {
+        try (Connection connection = openReadConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT action,material,actor,created_at FROM block_history WHERE world=? AND x=? AND y=? AND z=? ORDER BY created_at DESC,id DESC LIMIT 10")) {
+            statement.setString(1, block.getWorld().getName()); statement.setInt(2, block.getX());
+            statement.setInt(3, block.getY()); statement.setInt(4, block.getZ());
+            try (ResultSet rows = statement.executeQuery()) {
+                player.sendMessage("§6History: §f" + block.getType() + " §7at " + block.getX() + " " + block.getY() + " " + block.getZ());
+                int count = 0;
+                while (rows.next()) {
+                    count++;
+                    String actor = rows.getString("actor");
+                    player.sendMessage("§7" + TIME_FORMAT.format(Instant.ofEpochSecond(rows.getLong("created_at")))
+                            + " §f" + rows.getString("action") + " §e" + rows.getString("material")
+                            + " §7by §b" + (actor == null ? "Environment" : actor));
+                }
+                if (count == 0) player.sendMessage("§7No history recorded.");
+            }
+        } catch (SQLException exception) { player.sendMessage("§cCould not read block history."); }
+    }
+
+    private void applyHistory(Player player, int radius, Filter filter, boolean restore) {
+        StringBuilder sql = new StringBuilder("SELECT id,x,y,z,action,before_material,after_material,before_data,after_data FROM block_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND created_at>=? AND before_material IS NOT NULL AND after_material IS NOT NULL");
+        if (filter.actor != null) sql.append(" AND actor LIKE ?");
+        if (filter.action != null) sql.append(" AND action LIKE ?");
+        sql.append(restore ? " ORDER BY created_at ASC,id ASC LIMIT ?" : " ORDER BY created_at DESC,id DESC LIMIT ?");
+        List<String[]> changes = new ArrayList<>();
+        try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            int i = bindArea(statement, player.getLocation(), radius);
+            statement.setLong(i++, filter.since);
+            if (filter.actor != null) statement.setString(i++, filter.actor);
+            if (filter.action != null) statement.setString(i++, "%" + filter.action + "%");
+            statement.setInt(i, filter.limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) changes.add(new String[]{rows.getString("x"), rows.getString("y"), rows.getString("z"),
+                        rows.getString(restore ? "after_material" : "before_material"),
+                        rows.getString(restore ? "after_data" : "before_data"),
+                        rows.getString(restore ? "before_material" : "after_material")});
+            }
+        } catch (SQLException exception) { player.sendMessage("§cCould not prepare operation."); return; }
+        int changed = 0, skipped = 0;
+        for (String[] row : changes) {
+            int x = Integer.parseInt(row[0]), y = Integer.parseInt(row[1]), z = Integer.parseInt(row[2]);
+            Block block = player.getWorld().getBlockAt(x, y, z);
+            Material expected;
+            try { expected = Material.valueOf(row[5]); } catch (IllegalArgumentException exception) { skipped++; continue; }
+            if (block.getType() != expected) { skipped++; continue; }
+            Material target;
+            try { target = Material.valueOf(row[3]); } catch (IllegalArgumentException exception) { skipped++; continue; }
+            Material old = block.getType();
+            String oldData = block.getBlockData().getAsString();
+            block.setType(target, false);
+            if (row[4] != null && !row[4].isBlank() && target.isBlock()) {
+                try { block.setBlockData(getServer().createBlockData(row[4]), false); }
+                catch (IllegalArgumentException ignored) { /* Material restoration remains valid. */ }
+            }
+            if (target.isAir()) {
+                Set<String> entries = readPlacedBlocks(block.getChunk());
+                if (entries.remove(localKey(block))) writePlacedBlocks(block.getChunk(), entries);
+            } else if (restore) {
+                Set<String> entries = readPlacedBlocks(block.getChunk());
+                entries.add(localKey(block)); writePlacedBlocks(block.getChunk(), entries);
+            }
+            recordBlock(block, restore ? "RESTORE" : "ROLLBACK", old, target, oldData,
+                    block.getBlockData().getAsString(), player.getName());
+            changed++;
         }
-        if (found == 0) sender.sendMessage("§7No recorded block changes found in that area.");
-        else sender.sendMessage("§aShowing " + found + " recent history entries.");
+        player.sendMessage("§a" + (restore ? "Restored " : "Rolled back ") + changed
+                + " block(s). §7Skipped " + skipped + " because their current state did not match.");
     }
 
-    private boolean isPlayerPlaced(Block block) {
-        return readPlacedBlocks(block.getChunk()).contains(localKey(block));
+    private void showInventoryHistory(CommandSender sender, Location center, int radius) {
+        if (radius < 1 || radius > 32) { sender.sendMessage("§cRadius must be 1-32."); return; }
+        try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT x,y,z,action,item,amount,actor,created_at FROM inventory_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? ORDER BY created_at DESC,id DESC LIMIT 30")) {
+            bindArea(statement, center, radius);
+            try (ResultSet rows = statement.executeQuery()) {
+                int count = 0;
+                while (rows.next()) {
+                    count++;
+                    sender.sendMessage("§7[" + TIME_FORMAT.format(Instant.ofEpochSecond(rows.getLong("created_at")))
+                            + "] §f" + rows.getString("action") + " §e" + rows.getInt("amount") + "x "
+                            + rows.getString("item") + " §7at " + rows.getInt("x") + " " + rows.getInt("y")
+                            + " " + rows.getInt("z") + " by §b" + rows.getString("actor"));
+                }
+                if (count == 0) sender.sendMessage("§7No inventory interactions recorded.");
+            }
+        } catch (SQLException exception) { sender.sendMessage("§cInventory history query failed."); }
     }
 
+    private boolean isPlayerPlaced(Block block) { return readPlacedBlocks(block.getChunk()).contains(localKey(block)); }
     private Set<String> readPlacedBlocks(Chunk chunk) {
-        String stored = chunk.getPersistentDataContainer()
-                .get(placedBlocksKey, PersistentDataType.STRING);
+        String stored = chunk.getPersistentDataContainer().get(placedBlocksKey, PersistentDataType.STRING);
         Set<String> result = new LinkedHashSet<>();
-        if (stored != null && !stored.isBlank()) {
-            for (String entry : stored.split(";")) {
-                if (!entry.isBlank()) result.add(entry);
-            }
-        }
+        if (stored != null && !stored.isBlank()) for (String entry : stored.split(";")) if (!entry.isBlank()) result.add(entry);
         return result;
     }
-
     private void writePlacedBlocks(Chunk chunk, Set<String> entries) {
-        if (entries.isEmpty()) {
-            chunk.getPersistentDataContainer().remove(placedBlocksKey);
-        } else {
-            chunk.getPersistentDataContainer().set(placedBlocksKey, PersistentDataType.STRING,
-                    String.join(";", entries));
-        }
+        if (entries.isEmpty()) chunk.getPersistentDataContainer().remove(placedBlocksKey);
+        else chunk.getPersistentDataContainer().set(placedBlocksKey, PersistentDataType.STRING, String.join(";", entries));
     }
-
-    private String localKey(Block block) {
-        return (block.getX() & 15) + "," + block.getY() + "," + (block.getZ() & 15);
-    }
-
+    private String localKey(Block block) { return (block.getX() & 15) + "," + block.getY() + "," + (block.getZ() & 15); }
     private void logPrevented(String reason, Block block) {
-        if (!getConfig().getBoolean("logging.prevented-actions", true)) return;
-        getLogger().info("Prevented " + reason + " at " + block.getWorld().getName()
-                + " " + block.getX() + " " + block.getY() + " " + block.getZ() + ".");
+        if (getConfig().getBoolean("logging.prevented-actions", true))
+            getLogger().info("Prevented " + reason + " at " + block.getWorld().getName() + " "
+                    + block.getX() + " " + block.getY() + " " + block.getZ() + ".");
     }
 }
