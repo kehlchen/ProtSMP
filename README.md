@@ -21,7 +21,7 @@ ProtSMP protects Paper SMP builds from explosions and environmental griefing.
 
 ## Build
 
-Run `./gradlew build`. The plugin jar is created in `build/libs/`.
+Run `gradle build` from the repository root (with Gradle installed). The plugin jar is created in `build/libs/`.
 
 ## Configuration
 
