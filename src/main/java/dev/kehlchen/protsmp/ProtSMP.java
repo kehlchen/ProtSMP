@@ -414,9 +414,12 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     public void onSignChange(SignChangeEvent event) {
         if (!getConfig().getBoolean("history.sign-edits", true)) return;
         Block block = event.getBlock();
+        YamlConfiguration after = new YamlConfiguration();
+        after.set("kind", "sign");
+        after.set("lines", event.getLines());
         recordBlock(block, "SIGN_EDIT", block.getType(), block.getType(),
                 block.getBlockData().getAsString(), block.getBlockData().getAsString(),
-                serializeTile(block.getState()), serializeTile(block.getState()), event.getPlayer().getName());
+                serializeTile(block.getState()), after.saveToString(), event.getPlayer().getName());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
