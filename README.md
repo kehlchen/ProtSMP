@@ -48,7 +48,7 @@ Snapshots support container contents, sign text and spawner settings. Other bloc
 
 ## Known API boundaries
 - The Bukkit/Paper event API does not expose a universal reversible snapshot for every entity, physics update, plugin-driven mutation or inventory transfer. ProtSMP records the supported event families; it cannot guarantee complete CoreProtect parity.
-- Container rollback currently targets the latest matching recorded transaction, not arbitrary multi-transaction inventory history.
+- Container rollback processes up to 100 recent matching transactions in reverse chronological order and stops for a container if its live contents no longer match the recorded snapshot.
 - Entity and item-frame events are audit entries, not entity restoration/respawn operations.
 - Physics-only recalculations that do not expose an actual state transition are not logged as block changes; supported fluid/form/fade/grow/spread transitions are logged.
 - Sign, container and spawner data are serialized; arbitrary plugin-specific tile data is not.
