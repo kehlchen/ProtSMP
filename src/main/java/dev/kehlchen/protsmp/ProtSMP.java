@@ -253,7 +253,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                 return true;
             }
             recordBlock(block, "EXPLOSION:" + event.getBlock().getType(), block.getType(), Material.AIR,
-                    block.getBlockData().getAsString(), null, null);
+                    block.getBlockData().getAsString(), null, serializeTile(block.getState()), null, null);
             return false;
         });
     }
@@ -289,6 +289,104 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         if (isPlayerPlaced(source) || isPlayerPlaced(target) || isPlayerPlaced(target.getRelative(0, -1, 0))) {
             event.setCancelled(true);
             logPrevented("Lava flow/cast near a player-placed block", target);
+        }
+    }
+
+    private String serializeTile(BlockState state) {
+        YamlConfiguration yaml = new YamlConfiguration();
+        if (state instanceof Container container) {
+            yaml.set("kind", "container");
+            yaml.set("contents", Arrays.asList(container.getInventory().getContents()));
+        } else if (state instanceof Sign sign) {
+            yaml.set("kind", "sign");
+            yaml.set("lines", sign.getLines());
+        } else if (state instanceof CreatureSpawner spawner) {
+            yaml.set("kind", "spawner");
+            yaml.set("entity", spawner.getSpawnedType() == null ? null : spawner.getSpawnedType().name());
+            yaml.set("delay", spawner.getDelay());
+            yaml.set("min-delay", spawner.getMinSpawnDelay());
+            yaml.set("max-delay", spawner.getMaxSpawnDelay());
+            yaml.set("count", spawner.getSpawnCount());
+            yaml.set("range", spawner.getSpawnRange());
+            yaml.set("nearby", spawner.getMaxNearbyEntities());
+        } else return null;
+        return yaml.saveToString();
+    }
+
+    private void restoreTile(Block block, String serialized) {
+        if (serialized == null || serialized.isBlank()) return;
+        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(new StringReader(serialized));
+        BlockState state = block.getState();
+        String kind = yaml.getString("kind", "");
+        if (kind.equals("container") && state instanceof Container container) {
+            List<?> contents = yaml.getList("contents");
+            ItemStack[] items = new ItemStack[container.getInventory().getSize()];
+            if (contents != null) for (int i = 0; i < Math.min(items.length, contents.size()); i++) {
+                Object value = contents.get(i);
+                if (value instanceof ItemStack item) items[i] = item.clone();
+            }
+            container.getInventory().setContents(items);
+        } else if (kind.equals("sign") && state instanceof Sign sign) {
+            List<String> lines = yaml.getStringList("lines");
+            for (int i = 0; i < Math.min(4, lines.size()); i++) sign.setLine(i, lines.get(i));
+        } else if (kind.equals("spawner") && state instanceof CreatureSpawner spawner) {
+            String entity = yaml.getString("entity");
+            if (entity != null) try { spawner.setSpawnedType(org.bukkit.entity.EntityType.valueOf(entity)); }
+            catch (IllegalArgumentException ignored) { }
+            spawner.setDelay(yaml.getInt("delay"));
+            spawner.setMinSpawnDelay(yaml.getInt("min-delay"));
+            spawner.setMaxSpawnDelay(yaml.getInt("max-delay"));
+            spawner.setSpawnCount(yaml.getInt("count"));
+            spawner.setSpawnRange(yaml.getInt("range"));
+            spawner.setMaxNearbyEntities(yaml.getInt("nearby"));
+        } else return;
+        state.update(true, false);
+    }
+
+    private void recordEnvironmentalChange(Block block, String action, Material after, String afterData) {
+        recordBlock(block, action, block.getType(), after, block.getBlockData().getAsString(),
+                afterData, serializeTile(block.getState()), null, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockForm(BlockFormEvent event) {
+        recordEnvironmentalChange(event.getBlock(), "FORM", event.getNewState().getType(),
+                event.getNewState().getBlockData().getAsString());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockFade(BlockFadeEvent event) {
+        recordEnvironmentalChange(event.getBlock(), "FADE", event.getNewState().getType(),
+                event.getNewState().getBlockData().getAsString());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockGrow(BlockGrowEvent event) {
+        recordEnvironmentalChange(event.getBlock(), "GROW", event.getNewState().getType(),
+                event.getNewState().getBlockData().getAsString());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockSpread(BlockSpreadEvent event) {
+        recordEnvironmentalChange(event.getBlock(), "SPREAD", event.getNewState().getType(),
+                event.getNewState().getBlockData().getAsString());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityChangeBlock(EntityChangeBlockEvent event) {
+        Block block = event.getBlock();
+        recordBlock(block, "ENTITY_CHANGE:" + event.getEntityType(), block.getType(), event.getTo(),
+                block.getBlockData().getAsString(), event.getTo().createBlockData().getAsString(),
+                serializeTile(block.getState()), null, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onHangingBreak(HangingBreakByEntityEvent event) {
+        if (event.getEntity() instanceof ItemFrame frame) {
+            Block block = frame.getLocation().getBlock();
+            recordBlock(block, "ITEM_FRAME_BREAK", block.getType(), block.getType(),
+                    block.getBlockData().getAsString(), block.getBlockData().getAsString(),
+                    null, null, event.getRemover().getName() + ":ITEM_FRAME");
         }
     }
 
@@ -518,7 +616,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     }
 
     private void applyHistory(Player player, int radius, Filter filter, boolean restore) {
-        StringBuilder sql = new StringBuilder("SELECT id,x,y,z,action,before_material,after_material,before_data,after_data FROM block_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND created_at>=? AND before_material IS NOT NULL AND after_material IS NOT NULL");
+        StringBuilder sql = new StringBuilder("SELECT id,x,y,z,action,before_material,after_material,before_data,after_data,before_tile,after_tile FROM block_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND created_at>=? AND before_material IS NOT NULL AND after_material IS NOT NULL");
         if (filter.actor != null) sql.append(" AND actor LIKE ?");
         if (filter.action != null) sql.append(" AND action LIKE ?");
         sql.append(restore ? " ORDER BY created_at ASC,id ASC LIMIT ?" : " ORDER BY created_at DESC,id DESC LIMIT ?");
@@ -533,7 +631,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                 while (rows.next()) changes.add(new String[]{rows.getString("x"), rows.getString("y"), rows.getString("z"),
                         rows.getString(restore ? "after_material" : "before_material"),
                         rows.getString(restore ? "after_data" : "before_data"),
-                        rows.getString(restore ? "before_material" : "after_material")});
+                        rows.getString(restore ? "before_material" : "after_material"),
+                        rows.getString(restore ? "after_tile" : "before_tile")});
             }
         } catch (SQLException exception) { player.sendMessage("§cCould not prepare operation."); return; }
         int changed = 0, skipped = 0;
@@ -552,6 +651,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                 try { block.setBlockData(getServer().createBlockData(row[4]), false); }
                 catch (IllegalArgumentException ignored) { /* Material restoration remains valid. */ }
             }
+            restoreTile(block, row[6]);
             if (target.isAir()) {
                 Set<String> entries = readPlacedBlocks(block.getChunk());
                 if (entries.remove(localKey(block))) writePlacedBlocks(block.getChunk(), entries);
@@ -560,7 +660,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
                 entries.add(localKey(block)); writePlacedBlocks(block.getChunk(), entries);
             }
             recordBlock(block, restore ? "RESTORE" : "ROLLBACK", old, target, oldData,
-                    block.getBlockData().getAsString(), null, serializeTile(block.getState()), player.getName());
+                    block.getBlockData().getAsString(), null, null, serializeTile(block.getState()), player.getName());
             changed++;
         }
         player.sendMessage("§a" + (restore ? "Restored " : "Rolled back ") + changed
