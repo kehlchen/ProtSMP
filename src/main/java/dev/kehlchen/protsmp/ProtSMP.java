@@ -84,7 +84,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     private record Change(int x, int y, int z, String expected, String target,
                           String expectedData, String targetData, String targetTile) {}
     private record PendingOperation(List<Change> changes, boolean restore, long expiresAt) {}
-    private record PendingInventory(String world, int x, int y, int z, String before, String after, long expiresAt) {}
+    private record InventoryChange(int x, int y, int z, String before, String after) {}
+    private record PendingInventory(String world, List<InventoryChange> changes, long expiresAt) {}
     private final Map<UUID, PendingInventory> pendingInventories = new HashMap<>();
 
     @Override
@@ -510,9 +511,11 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         int amount = item == null ? 0 : item.getAmount();
         Inventory inventory = event.getView().getTopInventory();
         String before = serializeInventory(inventory);
-        getServer().getScheduler().runTask(this, () -> recordInventory(location.getBlock(),
-                "CLICK:" + event.getAction().name(), itemType, amount, player.getName(),
-                before, serializeInventory(inventory)));
+        getServer().getScheduler().runTask(this, () -> {
+            String after = serializeInventory(inventory);
+            if (!before.equals(after)) recordInventory(location.getBlock(),
+                    "CLICK:" + event.getAction().name(), itemType, amount, player.getName(), before, after);
+        });
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -524,9 +527,12 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         ItemStack item = event.getOldCursor();
         Inventory inventory = event.getView().getTopInventory();
         String before = serializeInventory(inventory);
-        getServer().getScheduler().runTask(this, () -> recordInventory(location.getBlock(), "DRAG",
-                item == null ? "UNKNOWN" : item.getType().name(), item == null ? 0 : item.getAmount(),
-                player.getName(), before, serializeInventory(inventory)));
+        getServer().getScheduler().runTask(this, () -> {
+            String after = serializeInventory(inventory);
+            if (!before.equals(after)) recordInventory(location.getBlock(), "DRAG",
+                    item == null ? "UNKNOWN" : item.getType().name(), item == null ? 0 : item.getAmount(),
+                    player.getName(), before, after);
+        });
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -851,39 +857,46 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
 
     private void prepareInventoryRollback(Player player, int radius) {
         try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(
-                "SELECT world,x,y,z,before_contents,after_contents FROM inventory_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND before_contents IS NOT NULL AND after_contents IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1")) {
+                "SELECT x,y,z,before_contents,after_contents FROM inventory_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND before_contents IS NOT NULL AND after_contents IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 100")) {
             bindArea(statement, player.getLocation(), radius);
+            List<InventoryChange> changes = new ArrayList<>();
             try (ResultSet rows = statement.executeQuery()) {
-                if (!rows.next()) { player.sendMessage("§7No reversible container interaction found."); return; }
-                PendingInventory pending = new PendingInventory(rows.getString("world"), rows.getInt("x"),
-                        rows.getInt("y"), rows.getInt("z"), rows.getString("before_contents"),
-                        rows.getString("after_contents"), System.currentTimeMillis() + 30_000);
-                pendingInventories.put(player.getUniqueId(), pending);
-                player.sendMessage("§eContainer rollback preview prepared for " + pending.x() + " "
-                        + pending.y() + " " + pending.z() + ".");
-                player.sendMessage("§cType /protsmp confirm within 30 seconds, or /protsmp cancel.");
+                while (rows.next()) changes.add(new InventoryChange(rows.getInt("x"), rows.getInt("y"),
+                        rows.getInt("z"), rows.getString("before_contents"), rows.getString("after_contents")));
             }
+            if (changes.isEmpty()) { player.sendMessage("§7No reversible container transactions found."); return; }
+            pendingInventories.put(player.getUniqueId(), new PendingInventory(
+                    player.getWorld().getName(), changes, System.currentTimeMillis() + 30_000));
+            player.sendMessage("§eContainer rollback preview: up to " + changes.size()
+                    + " transaction(s) across nearby containers.");
+            player.sendMessage("§cType /protsmp confirm within 30 seconds, or /protsmp cancel.");
         } catch (SQLException exception) { player.sendMessage("§cCould not prepare container rollback."); }
     }
 
     private void executeInventoryRollback(Player player, PendingInventory pending) {
         if (!player.getWorld().getName().equals(pending.world())) {
-            player.sendMessage("§cYou must be in the same world as the recorded container.");
+            player.sendMessage("§cYou must be in the same world as the recorded containers.");
             return;
         }
-        Block block = player.getWorld().getBlockAt(pending.x(), pending.y(), pending.z());
-        if (!(block.getState() instanceof Container container)) {
-            player.sendMessage("§cThe recorded container no longer exists.");
-            return;
+        int changed = 0, skipped = 0;
+        Set<String> failedLocations = new LinkedHashSet<>();
+        for (InventoryChange change : pending.changes()) {
+            String key = change.x() + ":" + change.y() + ":" + change.z();
+            if (failedLocations.contains(key)) { skipped++; continue; }
+            Block block = player.getWorld().getBlockAt(change.x(), change.y(), change.z());
+            if (!(block.getState() instanceof Container container)) {
+                failedLocations.add(key); skipped++; continue;
+            }
+            if (!serializeInventory(container.getInventory()).equals(change.after())) {
+                failedLocations.add(key); skipped++; continue;
+            }
+            container.getInventory().setContents(deserializeInventory(change.before(),
+                    container.getInventory().getSize()));
+            container.update(true, false);
+            changed++;
         }
-        String current = serializeInventory(container.getInventory());
-        if (!current.equals(pending.after())) {
-            player.sendMessage("§cContainer contents changed since the snapshot; rollback was skipped.");
-            return;
-        }
-        container.getInventory().setContents(deserializeInventory(pending.before(), container.getInventory().getSize()));
-        container.update(true, false);
-        player.sendMessage("§aContainer inventory restored to its previous contents.");
+        player.sendMessage("§aReverted " + changed + " container transaction(s). §7Skipped "
+                + skipped + " because the container was missing or its contents no longer matched.");
     }
 
     private void showInventoryHistory(CommandSender sender, Location center, int radius) {
