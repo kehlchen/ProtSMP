@@ -80,6 +80,8 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
     private record Change(int x, int y, int z, String expected, String target,
                           String expectedData, String targetData, String targetTile) {}
     private record PendingOperation(List<Change> changes, boolean restore, long expiresAt) {}
+    private record PendingInventory(String world, int x, int y, int z, String before, String after, long expiresAt) {}
+    private final Map<UUID, PendingInventory> pendingInventories = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -558,10 +560,16 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         if (args[0].equalsIgnoreCase("confirm")) {
             if (!(sender instanceof Player player)) { sender.sendMessage("Players only."); return true; }
             PendingOperation pending = pendingOperations.remove(player.getUniqueId());
-            if (pending == null || pending.expiresAt() < System.currentTimeMillis()) {
-                sender.sendMessage("§cNo pending operation. Prepare a rollback or restore first."); return true;
+            if (pending != null && pending.expiresAt() >= System.currentTimeMillis()) {
+                executeChanges(player, pending);
+                return true;
             }
-            executeChanges(player, pending);
+            PendingInventory inventoryPending = pendingInventories.remove(player.getUniqueId());
+            if (inventoryPending != null && inventoryPending.expiresAt() >= System.currentTimeMillis()) {
+                executeInventoryRollback(player, inventoryPending);
+                return true;
+            }
+            sender.sendMessage("§cNo pending operation. Prepare a rollback or restore first.");
             return true;
         }
         if (args[0].equalsIgnoreCase("cancel")) {
@@ -582,6 +590,15 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
             } catch (IllegalArgumentException exception) { sender.sendMessage("§c" + exception.getMessage()); }
             return true;
         }
+        if (args[0].equalsIgnoreCase("inventoryrollback")) {
+            if (!(sender instanceof Player player) || !sender.hasPermission("protsmp.rollback")) {
+                sender.sendMessage("§cPlayers with rollback permission only."); return true;
+            }
+            int radius = args.length > 1 ? Integer.parseInt(args[1]) : 5;
+            if (radius < 1 || radius > 32) { sender.sendMessage("§cRadius must be 1-32."); return true; }
+            prepareInventoryRollback(player, radius);
+            return true;
+        }
         if (args[0].equalsIgnoreCase("inventory")) {
             if (!(sender instanceof Player player) || !sender.hasPermission("protsmp.lookup")) {
                 sender.sendMessage("§cPlayers with lookup permission only."); return true;
@@ -600,6 +617,7 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         sender.sendMessage("§e/protsmp rollback|restore [radius] [player=name] [action=BREAK] [since=2d] [limit=100]");
         sender.sendMessage("§e/protsmp confirm | cancel");
         sender.sendMessage("§e/protsmp inventory [radius]");
+        sender.sendMessage("§e/protsmp inventoryrollback [radius]");
     }
 
     private void showHistory(CommandSender sender, Location center, int radius, Filter filter) {
@@ -718,6 +736,43 @@ public final class ProtSMP extends JavaPlugin implements Listener, CommandExecut
         }
         player.sendMessage("§a" + (pending.restore() ? "Restored " : "Rolled back ") + changed
                 + " block(s). §7Skipped " + skipped + " because their state changed.");
+    }
+
+    private void prepareInventoryRollback(Player player, int radius) {
+        try (Connection connection = openReadConnection(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT world,x,y,z,before_contents,after_contents FROM inventory_history WHERE world=? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ? AND before_contents IS NOT NULL AND after_contents IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1")) {
+            bindArea(statement, player.getLocation(), radius);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) { player.sendMessage("§7No reversible container interaction found."); return; }
+                PendingInventory pending = new PendingInventory(rows.getString("world"), rows.getInt("x"),
+                        rows.getInt("y"), rows.getInt("z"), rows.getString("before_contents"),
+                        rows.getString("after_contents"), System.currentTimeMillis() + 30_000);
+                pendingInventories.put(player.getUniqueId(), pending);
+                player.sendMessage("§eContainer rollback preview prepared for " + pending.x() + " "
+                        + pending.y() + " " + pending.z() + ".");
+                player.sendMessage("§cType /protsmp confirm within 30 seconds, or /protsmp cancel.");
+            }
+        } catch (SQLException exception) { player.sendMessage("§cCould not prepare container rollback."); }
+    }
+
+    private void executeInventoryRollback(Player player, PendingInventory pending) {
+        if (!player.getWorld().getName().equals(pending.world())) {
+            player.sendMessage("§cYou must be in the same world as the recorded container.");
+            return;
+        }
+        Block block = player.getWorld().getBlockAt(pending.x(), pending.y(), pending.z());
+        if (!(block.getState() instanceof Container container)) {
+            player.sendMessage("§cThe recorded container no longer exists.");
+            return;
+        }
+        String current = serializeInventory(container.getInventory());
+        if (!current.equals(pending.after())) {
+            player.sendMessage("§cContainer contents changed since the snapshot; rollback was skipped.");
+            return;
+        }
+        container.getInventory().setContents(deserializeInventory(pending.before(), container.getInventory().getSize()));
+        container.update(true, false);
+        player.sendMessage("§aContainer inventory restored to its previous contents.");
     }
 
     private void showInventoryHistory(CommandSender sender, Location center, int radius) {
